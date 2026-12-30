@@ -48,6 +48,11 @@ private struct ColorsTab: View {
         Binding { item.wrappedValue != nil } set: { if !$0 { item.wrappedValue = nil } }
     }
 
+    private var statusText: String {
+        if store.isWarmingUp { return "\(store.statusText). Slider changes show at full strength for a few seconds." }
+        return store.isOn ? store.statusText : "\(store.statusText). Slider changes show for a few seconds."
+    }
+
     private var presetList: some View {
         VStack(alignment: .leading, spacing: 0) {
             List(selection: Binding { store.selectedPreset?.id } set: { id in
@@ -90,8 +95,7 @@ private struct ColorsTab: View {
                 Section {
                     Toggle(isOn: Binding { store.isOn } set: { store.setOn($0) }) {
                         Text("Night mode")
-                        Text(store.isOn ? store.statusText
-                             : "\(store.statusText). Slider changes show for a few seconds.")
+                        Text(statusText)
                     }
                 }
                 Section {
@@ -155,7 +159,7 @@ private struct ScheduleTab: View {
             Section {
                 Toggle("Turn night mode on and off at set times", isOn: binding(\.isEnabled))
                 Group {
-                    DatePicker("Turn on at", selection: time(\.start), displayedComponents: .hourAndMinute)
+                    startRows
                     DatePicker("Turn off at", selection: time(\.end), displayedComponents: .hourAndMinute)
                     Picker("Colors", selection: binding(\.presetID)) {
                         Text("Last used").tag(UUID?.none)
@@ -165,13 +169,22 @@ private struct ScheduleTab: View {
                 }
                 .disabled(!store.schedule.isEnabled)
             } footer: {
-                if store.schedule.isEnabled, store.schedule.start == store.schedule.end {
+                if store.schedule.isEnabled, store.schedule.isEmpty {
                     Text("The two times are the same, so the schedule does nothing.").foregroundStyle(.red)
                 } else {
                     Text("You can still switch night mode by hand. Your choice stays until the next set time.")
                         .foregroundStyle(.secondary)
                 }
             }
+            Section {
+                Toggle("Warm up gradually", isOn: binding(\.isGradual))
+                if store.schedule.isGradual {
+                    DatePicker("Full colors at", selection: time(\.fullAt), displayedComponents: .hourAndMinute)
+                }
+            } footer: {
+                gradualNote
+            }
+            .disabled(!store.schedule.isEnabled)
             Section {
                 Toggle("Open NightTint at login", isOn: Binding { login.isOn } set: { login.set($0) })
             } footer: {
@@ -186,5 +199,57 @@ private struct ScheduleTab: View {
         }
         .formStyle(.grouped)
         .onAppear { login.refresh() }
+    }
+
+    // MARK: Start time
+
+    private var startDate: Date? { store.schedule.startDate(on: Date()) }
+
+    @ViewBuilder private var startRows: some View {
+        Picker("Turn on at", selection: binding(\.startsAtSunset)) {
+            Text("Set time").tag(false)
+            Text("Sunset").tag(true)
+        }
+        .pickerStyle(.segmented)
+
+        if store.schedule.startsAtSunset {
+            Stepper(value: binding(\.sunsetShift), in: -120...120, step: 5) {
+                Text(shiftText)
+                Text(sunsetNote)
+            }
+        } else {
+            DatePicker("Start time", selection: time(\.start), displayedComponents: .hourAndMinute)
+        }
+    }
+
+    private var shiftText: String {
+        let shift = store.schedule.sunsetShift
+        if shift == 0 { return "At sunset" }
+        return "\(abs(shift)) min \(shift < 0 ? "before" : "after") sunset"
+    }
+
+    private var sunsetNote: String {
+        guard let place = Place.main(of: .current), place.sunset(on: Date(), calendar: .current) != nil,
+              let startDate else {
+            return "No sunset time for your time zone today. Using \(Schedule.timeText(store.schedule.start))."
+        }
+        return "Today at \(Schedule.timeText(startDate)), based on \(place.name) (your time zone)"
+    }
+
+    // MARK: Gradual change
+
+    @ViewBuilder private var gradualNote: some View {
+        if !store.schedule.isGradual {
+            Text("Off: the full colors show right at the start time.").foregroundStyle(.secondary)
+        } else if let start = startDate {
+            if let full = store.schedule.fullDate(forStart: start) {
+                let rate = (60 / full.timeIntervalSince(start)).formatted(.percent.precision(.significantDigits(1...2)))
+                Text("Goes from normal colors at \(Schedule.timeText(start)) to full colors at \(Schedule.timeText(full)), about \(rate) every minute.")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("This time is not between the start (\(Schedule.timeText(start))) and the end, so the full colors show right away.")
+                    .foregroundStyle(.red)
+            }
+        }
     }
 }

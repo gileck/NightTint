@@ -14,6 +14,9 @@ final class NightStore {
         /// The last start or end time that was acted on.
         /// A manual change stays in place until the next one.
         var handledBoundary: Date?
+        /// True while the schedule controls the strength. Switching by hand ends it.
+        /// Optional because older saved settings do not have it.
+        var followsGradualChange: Bool?
     }
 
     private static let key = "state"
@@ -21,11 +24,15 @@ final class NightStore {
 
     private var state: SavedState { didSet { save() } }
     let isFirstLaunch: Bool
+    /// How much of the night colors is shown, from 0 to 1. Below 1 only during a gradual change.
+    private(set) var strength = 1.0
 
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let driver: DisplayDriver
     @ObservationIgnored private let fadeSeconds: Double
     @ObservationIgnored private var shownCurve = ColorCurve.identity
+    /// Where the current fade ends.
+    @ObservationIgnored private var targetCurve = ColorCurve.identity
     @ObservationIgnored private var fadeTask: Task<Void, Never>?
     @ObservationIgnored private var previewTask: Task<Void, Never>?
 
@@ -51,13 +58,16 @@ final class NightStore {
     /// Call once after launch.
     func start(now: Date = Date()) {
         if isFirstLaunch { save() }
-        if state.isOn { show(ColorCurve(state.colors)) }
+        updateStrength(now: now)
+        if state.isOn { show(nightCurve) }
         checkSchedule(now: now)
     }
 
     /// Call often, and after wake or a display change.
     func tick(now: Date = Date()) {
         checkSchedule(now: now)
+        updateStrength(now: now)
+        if isOn, !isPreviewing, nightCurve != targetCurve { show(nightCurve, fade: false) }
         driver.refresh()
     }
 
@@ -71,10 +81,31 @@ final class NightStore {
 
     var isOn: Bool { state.isOn }
 
+    /// Switches by hand. Turning on shows the full colors right away.
     func setOn(_ on: Bool) {
-        previewTask?.cancel()
+        turn(on, gradually: false, now: Date())
+    }
+
+    private func turn(_ on: Bool, gradually: Bool, now: Date) {
+        endPreview()
+        state.followsGradualChange = on && gradually
         state.isOn = on
-        show(on ? ColorCurve(state.colors) : .identity)
+        updateStrength(now: now)
+        show(on ? nightCurve : .identity)
+    }
+
+    // MARK: Gradual change
+
+    var isWarmingUp: Bool { isOn && strength < 1 }
+
+    private var nightCurve: ColorCurve {
+        let full = ColorCurve(state.colors)
+        return strength < 1 ? ColorCurve.identity.mixed(with: full, amount: strength) : full
+    }
+
+    private func updateStrength(now: Date) {
+        let new = state.isOn && state.followsGradualChange == true ? state.schedule.strength(at: now) : 1
+        if new != strength { strength = new }
     }
 
     // MARK: Colors
@@ -85,17 +116,25 @@ final class NightStore {
             guard newValue != state.colors else { return }
             state.colors = newValue
             show(ColorCurve(newValue), fade: false)
-            if !state.isOn { endPreviewLater() }
+            if !state.isOn || isWarmingUp { endPreviewLater() }
         }
     }
 
-    /// When night mode is off, slider changes are shown for a few seconds only.
-    private func endPreviewLater() {
+    private var isPreviewing: Bool { previewTask != nil }
+
+    private func endPreview() {
         previewTask?.cancel()
+        previewTask = nil
+    }
+
+    /// When night mode is off or still warming up, slider changes show at full strength for a few seconds only.
+    private func endPreviewLater() {
+        endPreview()
         previewTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(Self.previewSeconds))
-            guard !Task.isCancelled, let self, !self.isOn else { return }
-            self.show(.identity)
+            guard !Task.isCancelled, let self else { return }
+            self.previewTask = nil
+            self.show(self.isOn ? self.nightCurve : .identity)
         }
     }
 
@@ -105,11 +144,15 @@ final class NightStore {
     var selectedPreset: Preset? { state.presets.first { $0.id == state.selectedPresetID } }
     var hasUnsavedChanges: Bool { selectedPreset.map { $0.colors != state.colors } ?? true }
 
-    /// Loads a preset and turns night mode on.
+    /// Loads a preset and turns night mode on at full strength.
     func use(_ preset: Preset) {
+        load(preset)
+        setOn(true)
+    }
+
+    private func load(_ preset: Preset) {
         state.colors = preset.colors
         state.selectedPresetID = preset.id
-        setOn(true)
     }
 
     func savePreset(named name: String) {
@@ -153,12 +196,15 @@ final class NightStore {
             state.handledBoundary = nil
             return
         }
-        if new.isEnabled != old.isEnabled || new.start != old.start || new.end != old.end {
+        var oldTimes = old
+        oldTimes.presetID = new.presetID
+        if new != oldTimes {
             // New times apply right away.
             state.handledBoundary = nil
             checkSchedule(now: now)
         } else if isOn, new.lastBoundary(at: now)?.turnsOn == true, let preset = schedulePreset {
-            use(preset)
+            load(preset)
+            turn(true, gradually: isWarmingUp, now: now)
         }
     }
 
@@ -167,27 +213,42 @@ final class NightStore {
     }
 
     private func checkSchedule(now: Date) {
-        guard let boundary = state.schedule.lastBoundary(at: now),
+        let schedule = state.schedule
+        guard let boundary = schedule.lastBoundary(at: now),
               boundary.date != state.handledBoundary else { return }
+        // If the user turned night mode on by hand before the start time, the screen already has the
+        // full colors. Starting again from normal colors would look wrong, so keep them.
+        // This does not count when an end time was missed since then, for example during sleep.
+        let missedEnd = state.handledBoundary.map { handled in
+            schedule.lastEnd(at: now).map { $0 > handled } ?? false
+        } ?? true
+        let alreadyOn = isOn && !missedEnd
         state.handledBoundary = boundary.date
-        if boundary.turnsOn, let preset = schedulePreset {
-            use(preset)
-        } else if boundary.turnsOn != isOn {
-            setOn(boundary.turnsOn)
+
+        guard boundary.turnsOn else {
+            if isOn { turn(false, gradually: false, now: now) }
+            return
         }
+        if let schedulePreset { load(schedulePreset) }
+        turn(true, gradually: schedule.isGradual && !alreadyOn, now: now)
     }
 
     var statusText: String {
         let schedule = state.schedule
-        guard schedule.isEnabled, schedule.start != schedule.end else { return isOn ? "On" : "Off" }
-        return isOn ? "On until \(Schedule.timeText(schedule.end))"
-                    : "Turns on at \(Schedule.timeText(schedule.start))"
+        guard schedule.isEnabled, !schedule.isEmpty else { return isOn ? "On" : "Off" }
+        if isWarmingUp {
+            let percent = strength.formatted(.percent.precision(.fractionLength(0)))
+            return "Warming up: \(percent), full at \(Schedule.timeText(schedule.fullAt))"
+        }
+        if isOn { return "On until \(Schedule.timeText(schedule.end))" }
+        return schedule.nextStart(after: Date()).map { "Turns on at \(Schedule.timeText($0))" } ?? "Off"
     }
 
     // MARK: Private
 
     private func show(_ target: ColorCurve, fade: Bool = true) {
         fadeTask?.cancel()
+        targetCurve = target
         guard fade, fadeSeconds > 0 else {
             finish(target)
             return
